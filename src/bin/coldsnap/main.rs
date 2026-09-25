@@ -130,9 +130,11 @@ async fn run() -> Result<()> {
             );
 
             let progress_bar = build_progress_bar(upload_args.no_progress, "Uploading");
-            let zero_blocks = upload_args
-                .omit_zero_blocks
-                .then_some(UploadZeroBlocks::Omit);
+            let zero_blocks = resolve_zero_blocks(
+                upload_args.omit_zero_blocks,
+                upload_args.detect_holes,
+                upload_args.holes_from_sidecar,
+            )?;
 
             debug!("Uploading {}", upload_args.file.display());
             let snapshot_id = uploader
@@ -162,6 +164,52 @@ async fn run() -> Result<()> {
                     .wait_for_completed(&snapshot_id)
                     .await
                     .context(error::WaitSnapshotSnafu)?;
+            }
+        }
+
+        SubCommand::Map(map_args) => {
+            ensure!(
+                map_args.file.file_name().is_some(),
+                error::ValidateFilenameSnafu {
+                    path: map_args.file.clone()
+                }
+            );
+            ensure!(
+                map_args.file.exists(),
+                error::FileDoesNotExistSnafu {
+                    path: map_args.file.clone()
+                }
+            );
+            // `None` means stdout.
+            let dest = match map_args.output {
+                Some(dest) if dest.as_os_str() == "-" => None,
+                Some(dest) => Some(dest),
+                None => Some(default_sidecar_path(&map_args.file)),
+            };
+            if let Some(dest) = &dest {
+                ensure!(
+                    map_args.force || !dest.exists(),
+                    error::FileExistsSnafu { path: dest.clone() }
+                );
+            }
+            debug!(
+                "Generating hole map side-car for {}",
+                map_args.file.display()
+            );
+            // SEEK_DATA/SEEK_HOLE is only available on std's sync File.
+            let file = map_args.file.clone();
+            let text = tokio::task::spawn_blocking(move || coldsnap::generate_sidecar(&file))
+                .await
+                .context(error::GenerateSidecarTaskSnafu)?
+                .context(error::GenerateSidecarSnafu)?;
+            match dest {
+                None => print!("{text}"),
+                Some(dest) => {
+                    tokio::fs::write(&dest, &text)
+                        .await
+                        .context(error::WriteSidecarSnafu { file: dest.clone() })?;
+                    eprintln!("wrote side-car to {}", dest.display());
+                }
             }
         }
 
@@ -317,6 +365,7 @@ struct Args {
 enum SubCommand {
     Download(DownloadArgs),
     Upload(UploadArgs),
+    Map(MapArgs),
     Wait(WaitArgs),
 }
 
@@ -411,6 +460,35 @@ mod test {
             assert!(tag_from_str(input).is_err());
         }
     }
+
+    #[test]
+    fn resolve_zero_blocks_modes() {
+        // No flags: upload everything.
+        let sidecar = || Some(PathBuf::from("image.map.json"));
+        assert!(resolve_zero_blocks(false, false, None).unwrap().is_none());
+        // --omit-zero-blocks: content-scan omission.
+        assert_eq!(
+            resolve_zero_blocks(true, false, None).unwrap(),
+            Some(UploadZeroBlocks::Omit)
+        );
+        // --detect-holes: hole-only omission.
+        assert_eq!(
+            resolve_zero_blocks(false, true, None).unwrap(),
+            Some(UploadZeroBlocks::OmitHoles)
+        );
+        // --holes-from-sidecar: hole-only omission, map read from the side-car.
+        assert_eq!(
+            resolve_zero_blocks(false, false, sidecar()).unwrap(),
+            Some(UploadZeroBlocks::OmitHolesFromSidecar(PathBuf::from(
+                "image.map.json"
+            )))
+        );
+        // Any two (or all three) modes together: rejected.
+        assert!(resolve_zero_blocks(true, true, None).is_err());
+        assert!(resolve_zero_blocks(true, false, sidecar()).is_err());
+        assert!(resolve_zero_blocks(false, true, sidecar()).is_err());
+        assert!(resolve_zero_blocks(true, true, sidecar()).is_err());
+    }
 }
 
 #[derive(FromArgs, PartialEq, Debug)]
@@ -449,8 +527,22 @@ struct UploadArgs {
     wait: bool,
 
     #[argh(switch)]
-    /// omit blocks of all zeros when uploading
+    /// omit all-zero blocks via content scan (accelerated by hole detection);
+    /// NOT safe for encrypted-launch snapshots (dropped allocated-zero blocks
+    /// read back as garbage once encrypted); mutually exclusive with
+    /// --detect-holes
     omit_zero_blocks: bool,
+
+    #[argh(switch)]
+    /// omit only never-written filesystem holes via SEEK_HOLE, uploading all
+    /// written data including zero blocks; safe for encrypted-launch snapshots;
+    /// mutually exclusive with --omit-zero-blocks
+    detect_holes: bool,
+
+    #[argh(option)]
+    /// like --detect-holes, but read the hole map from a qemu-img-map JSON
+    /// side-car at PATH instead of scanning the image
+    holes_from_sidecar: Option<PathBuf>,
 
     #[argh(option)]
     /// number of concurrent upload workers (default: 64)
@@ -461,12 +553,56 @@ struct UploadArgs {
     client_shards: Option<usize>,
 }
 
+/// Resolve the mutually-exclusive sparse-upload flags into a `ZeroBlocks` mode.
+fn resolve_zero_blocks(
+    omit_zero_blocks: bool,
+    detect_holes: bool,
+    holes_from_sidecar: Option<PathBuf>,
+) -> Result<Option<UploadZeroBlocks>> {
+    let modes_set = u8::from(omit_zero_blocks)
+        + u8::from(detect_holes)
+        + u8::from(holes_from_sidecar.is_some());
+    ensure!(modes_set <= 1, error::ConflictingSparseModesSnafu);
+    Ok(if omit_zero_blocks {
+        Some(UploadZeroBlocks::Omit)
+    } else if detect_holes {
+        Some(UploadZeroBlocks::OmitHoles)
+    } else {
+        holes_from_sidecar.map(UploadZeroBlocks::OmitHolesFromSidecar)
+    })
+}
+
 /// Turn a user-specified duration in seconds into a Duration object, for argh parsing.
 fn seconds_from_str(input: &str) -> std::result::Result<Duration, String> {
     let seconds: u64 = input
         .parse()
         .map_err(|e: std::num::ParseIntError| e.to_string())?;
     Ok(Duration::from_secs(seconds))
+}
+
+#[derive(FromArgs, PartialEq, Debug)]
+#[argh(subcommand, name = "map")]
+/// Generate a qemu-img-map-compatible JSON hole-map side-car for a raw image,
+/// for use with `upload --holes-from-sidecar`.
+struct MapArgs {
+    #[argh(positional)]
+    /// path to the raw (uncompressed) image file
+    file: PathBuf,
+
+    #[argh(option, short = 'o')]
+    /// side-car path (default: <image>.map.json; use "-" for stdout)
+    output: Option<PathBuf>,
+
+    #[argh(switch)]
+    /// overwrite an existing side-car
+    force: bool,
+}
+
+/// The default side-car path for an image: `<image>.map.json`.
+fn default_sidecar_path(image: &std::path::Path) -> PathBuf {
+    let mut name = image.as_os_str().to_os_string();
+    name.push(".map.json");
+    PathBuf::from(name)
 }
 
 #[derive(FromArgs, PartialEq, Debug)]
@@ -532,5 +668,23 @@ mod error {
 
         #[snafu(display("--parent-snapshot-id and --kms-key-id cannot be used together (EBS StartSnapshot rejects Encrypted + ParentSnapshotId)"))]
         ParentAndKms,
+
+        #[snafu(display(
+            "--omit-zero-blocks, --detect-holes, and --holes-from-sidecar are \
+             mutually exclusive; choose at most one"
+        ))]
+        ConflictingSparseModes,
+
+        #[snafu(display("Failed to generate hole-map side-car: {}", source))]
+        GenerateSidecar { source: coldsnap::MapError },
+
+        #[snafu(display("Side-car generation task failed: {}", source))]
+        GenerateSidecarTask { source: tokio::task::JoinError },
+
+        #[snafu(display("Failed to write side-car '{}': {}", file.display(), source))]
+        WriteSidecar {
+            file: std::path::PathBuf,
+            source: std::io::Error,
+        },
     }
 }
