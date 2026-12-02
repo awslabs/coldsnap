@@ -437,7 +437,7 @@ struct UploadArgs {
     kms_key_id: Option<String>,
 
     #[argh(option)]
-    /// ID of an existing snapshot to record as the parent for EBS snapshot lineage; cannot be combined with --kms-key-id
+    /// ID of an existing snapshot to record as the parent for EBS snapshot lineage; cannot be combined with --kms-key-id or --omit-zero-blocks
     parent_snapshot_id: Option<String>,
 
     #[argh(switch)]

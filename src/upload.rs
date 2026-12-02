@@ -98,8 +98,26 @@ pub enum ZeroBlocks {
     Include,
     /// Omit blocks of all zeroes from the snapshot.
     /// This is incompatible with encrypted snapshots if the application expects to read zeroes
-    /// from those blocks.
+    /// from those blocks. It cannot be combined with a parent snapshot, since omitted blocks
+    /// would keep the parent's data instead of reading back as zeroes.
     Omit,
+}
+
+impl ZeroBlocks {
+    /// Whether this mode may leave blocks out of the snapshot.
+    fn omits_blocks(self) -> bool {
+        !matches!(self, ZeroBlocks::Include)
+    }
+}
+
+/// Reject combinations of upload options that would silently produce a wrong snapshot.
+fn validate_zero_blocks(zero_blocks: ZeroBlocks, has_parent: bool) -> Result<()> {
+    // Blocks left out of an incremental snapshot are inherited from the parent, not zeroed.
+    ensure!(
+        !(has_parent && zero_blocks.omits_blocks()),
+        error::OmitWithParentSnapshotSnafu
+    );
+    Ok(())
 }
 
 pub struct SnapshotUploader {
@@ -140,7 +158,9 @@ impl SnapshotUploader {
     /// * `kms_key_id` is the KMS key ARN to use for encryption.
     /// * `parent_snapshot_id` is the ID of an existing snapshot to record as the parent for EBS
     ///   snapshot lineage. Cannot be combined with `kms_key_id`, since EBS rejects requests that
-    ///   set both `Encrypted` and `ParentSnapshotId`.
+    ///   set both `Encrypted` and `ParentSnapshotId`. Cannot be combined with a `zero_blocks`
+    ///   mode that omits blocks, since blocks that are not uploaded keep the parent's data.
+    ///   Blocks past the end of the file are never uploaded, so they also keep the parent's data.
     #[allow(clippy::too_many_arguments)]
     pub async fn upload_from_file<P: AsRef<Path>>(
         &self,
@@ -184,6 +204,9 @@ impl SnapshotUploader {
                 needed: min_volume_size,
             }
         );
+
+        let zero_blocks = zero_blocks.unwrap_or(ZeroBlocks::Include);
+        validate_zero_blocks(zero_blocks, parent_snapshot_id.is_some())?;
 
         // Start the snapshot, which gives us the ID and block size we need.
         debug!("Uploading {volume_size}G to snapshot...");
@@ -229,8 +252,6 @@ impl SnapshotUploader {
             }
             None => Arc::new(None),
         };
-
-        let zero_blocks = zero_blocks.unwrap_or(ZeroBlocks::Include);
 
         // Create a context for each block that can be moved to another thread.
         let mut block_contexts = Vec::new();
@@ -664,6 +685,11 @@ mod error {
             source: std::num::TryFromIntError,
         },
 
+        #[snafu(display(
+            "Omitting zero blocks cannot be combined with a parent snapshot: omitted blocks would keep the parent's data"
+        ))]
+        OmitWithParentSnapshot,
+
         #[snafu(display("Worker count must be greater than zero"))]
         InvalidWorkerCount,
 
@@ -737,6 +763,17 @@ mod test {
         for (i, &want) in expected.iter().enumerate() {
             assert_eq!(i % num_shards, want);
         }
+    }
+
+    #[test]
+    fn omitting_blocks_with_parent_is_rejected() {
+        assert!(validate_zero_blocks(ZeroBlocks::Include, false).is_ok());
+        assert!(validate_zero_blocks(ZeroBlocks::Include, true).is_ok());
+        assert!(validate_zero_blocks(ZeroBlocks::Omit, false).is_ok());
+        assert!(matches!(
+            validate_zero_blocks(ZeroBlocks::Omit, true),
+            Err(Error(error::Error::OmitWithParentSnapshot))
+        ));
     }
 
     #[test]

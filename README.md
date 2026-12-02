@@ -58,6 +58,7 @@ If you want to omit blocks of all zeroes when uploading a snapshot, add `--omit-
 This was the historical behavior, but is usually incompatible with encrypted EBS snapshots.
 Applications that write zeroes to blocks will expect to read zeroes back, and for that to work, the blocks must be present in the snapshot.
 If unsure, avoid using this option.
+It cannot be combined with `--parent-snapshot-id`: blocks that are not uploaded to an incremental snapshot keep the parent snapshot's data instead of reading back as zeroes.
 
 ```
 $ coldsnap upload disk.img --omit-zero-blocks
