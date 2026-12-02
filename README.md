@@ -66,6 +66,19 @@ It cannot be combined with `--parent-snapshot-id`: blocks that are not uploaded 
 $ coldsnap upload disk.img --omit-zero-blocks
 ```
 
+If you want to omit only blocks that were never written, add `--detect-holes` instead.
+coldsnap omits a block only if it lies entirely in a filesystem hole and reads back as zeroes.
+On Linux it finds holes with `FIEMAP`, so blocks explicitly written with zeroes, including regions zeroed with `fallocate --zero-range` or preallocated with `fallocate`, are uploaded; regions removed with `fallocate --punch-hole` are holes.
+If the filesystem does not support `FIEMAP` (for example ZFS or tmpfs), coldsnap falls back to `SEEK_DATA`/`SEEK_HOLE`, which may report zero-range and preallocated regions as holes, and filesystems that store zero blocks as holes (such as ZFS with compression) report written zeroes as holes too.
+Omitted blocks still read back as non-zero data on encrypted volumes, so this is only safe for encrypted use if nothing reads never-written regions of the image before writing them, which is typically true for filesystem free space.
+This only helps if the file still has the sparseness it had when the image was created: decompressing it (for example with `lz4 -d`) or copying it with `cp --sparse=always` turns written zeroes into holes, and those blocks would then be omitted.
+If the filesystem does not support hole detection, or the source is a block device, every block is uploaded.
+`--detect-holes` cannot be combined with `--omit-zero-blocks` or `--parent-snapshot-id`.
+
+```
+$ coldsnap upload disk.img --detect-holes
+```
+
 If you want to encrypt with a specific KMS key when uploading a snapshot, add `--kms-key-id` and the desired ARN.
 
 ```

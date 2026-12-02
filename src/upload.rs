@@ -6,6 +6,7 @@ Upload Amazon EBS snapshots.
 */
 
 use crate::block_device::get_block_device_size;
+use crate::data_map::DataMap;
 use aws_sdk_ebs::primitives::ByteStream;
 use aws_sdk_ebs::types::{ChecksumAggregationMethod, ChecksumAlgorithm, SseType, Tag};
 use aws_sdk_ebs::Client as EbsClient;
@@ -24,7 +25,7 @@ use std::ffi::OsStr;
 use std::io::SeekFrom;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::fs::{self, File};
@@ -92,7 +93,8 @@ impl UploadStats {
 }
 
 /// Specify how blocks of all zeroes should be handled.
-#[derive(Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ZeroBlocks {
     /// Include blocks of all zeroes in the snapshot.
     Include,
@@ -104,6 +106,29 @@ pub enum ZeroBlocks {
     /// before writing them. It cannot be combined with a parent snapshot, since omitted blocks
     /// would keep the parent's data instead of reading back as zeroes.
     Omit,
+    /// Omit only blocks that lie entirely in a filesystem hole (unallocated) and read back as
+    /// zeroes. Blocks written with zeroes, including zero-range and preallocated extents, are
+    /// uploaded when the filesystem supports `FIEMAP` (Linux ext4, XFS, btrfs and others).
+    /// Otherwise `SEEK_HOLE` is used, which may report those extents as holes, and filesystems
+    /// that store zero blocks as holes (such as ZFS with compression) report them as holes too.
+    /// Only meaningful if the file's sparseness is preserved from image creation; decompressing
+    /// (e.g. `lz4 -d`) or copying with `--sparse` turns written zeroes into holes.
+    /// Omitted blocks still read back as non-zero data on encrypted volumes, like `Omit`, so this
+    /// is only safe if nothing reads never-written regions of the image before writing them.
+    /// It cannot be combined with a parent snapshot.
+    OmitHoles,
+}
+
+/// Decide whether a block is omitted from the snapshot.
+///
+/// A hole map can only narrow what `Omit` would skip: a block is never omitted unless it reads
+/// back as all zeroes, so a map that reports too much data only causes extra uploads.
+fn omit_block(mode: ZeroBlocks, in_hole: bool, all_zero: bool) -> bool {
+    match mode {
+        ZeroBlocks::Include => false,
+        ZeroBlocks::Omit => all_zero,
+        ZeroBlocks::OmitHoles => in_hole && all_zero,
+    }
 }
 
 impl ZeroBlocks {
@@ -211,6 +236,16 @@ impl SnapshotUploader {
         let zero_blocks = zero_blocks.unwrap_or(ZeroBlocks::Include);
         validate_zero_blocks(zero_blocks, parent_snapshot_id.is_some())?;
 
+        // Only `OmitHoles` needs a hole map; other modes skip the scan entirely. Scan before
+        // starting the snapshot so a failed scan doesn't leave a pending snapshot behind.
+        let data_map = match zero_blocks {
+            ZeroBlocks::OmitHoles => Some(Arc::new(
+                self.build_data_map(path, &file_meta, file_size).await?,
+            )),
+            _ => None,
+        };
+        let hole_mismatch_warned = Arc::new(AtomicBool::new(false));
+
         // Start the snapshot, which gives us the ID and block size we need.
         debug!("Uploading {volume_size}G to snapshot...");
         let (snapshot_id, block_size, encrypted) = self
@@ -222,10 +257,14 @@ impl SnapshotUploader {
                 parent_snapshot_id,
             )
             .await?;
-        if encrypted && matches!(zero_blocks, ZeroBlocks::Omit) {
+        if encrypted && zero_blocks.omits_blocks() {
+            let omitted = match zero_blocks {
+                ZeroBlocks::OmitHoles => "omitted hole blocks",
+                _ => "omitted zero blocks",
+            };
             warn!(
-                "Snapshot {snapshot_id} is encrypted: omitted zero blocks will read back as \
-                 non-zero data, not zeroes, on volumes created from it"
+                "Snapshot {snapshot_id} is encrypted: {omitted} will read back as non-zero data, \
+                 not zeroes, on volumes created from it"
             );
         }
         let file_blocks = (file_size + i64::from(block_size - 1)) / i64::from(block_size);
@@ -289,6 +328,8 @@ impl SnapshotUploader {
                 progress_bar: Arc::clone(&progress_bar),
                 ebs_client: self.client_for_block(i).clone(),
                 zero_blocks,
+                data_map: data_map.clone(),
+                hole_mismatch_warned: Arc::clone(&hole_mismatch_warned),
             });
 
             remaining_data -= i64::from(block_size);
@@ -399,6 +440,50 @@ impl SnapshotUploader {
             target: "i64",
         })?;
         Ok(file_len)
+    }
+
+    /// Build the hole map used by `ZeroBlocks::OmitHoles`. Falls back to a map with no holes,
+    /// which uploads every block, if hole detection is unavailable.
+    async fn build_data_map(
+        &self,
+        path: &Path,
+        file_meta: &std::fs::Metadata,
+        file_size: i64,
+    ) -> Result<DataMap> {
+        let size = u64::try_from(file_size).with_context(|_| error::ConvertNumberSnafu {
+            what: "file size",
+            number: file_size.to_string(),
+            target: "u64",
+        })?;
+        if file_meta.file_type().is_block_device() {
+            warn!(
+                "Hole detection is not supported for block device '{}'; uploading all blocks",
+                path.display()
+            );
+            return Ok(DataMap::full(size));
+        }
+        let scan_path = path.to_path_buf();
+        let scanned = tokio::task::spawn_blocking(move || DataMap::from_path(&scan_path, size))
+            .await
+            .context(error::HoleMapTaskSnafu)?
+            .context(error::BuildDataMapSnafu { path })?;
+        match scanned {
+            Some(map) => {
+                debug!(
+                    "Hole map for '{}': {} data extents",
+                    path.display(),
+                    map.extent_count()
+                );
+                Ok(map)
+            }
+            None => {
+                warn!(
+                    "Hole detection unsupported for '{}'; uploading all blocks",
+                    path.display()
+                );
+                Ok(DataMap::full(size))
+            }
+        }
     }
 
     /// Start a new snapshot and return the ID and block size for subsequent puts, and whether
@@ -522,15 +607,35 @@ impl SnapshotUploader {
                 offset,
             })?;
 
-        if let ZeroBlocks::Omit = context.zero_blocks {
-            let sparse = block.iter().all(|&byte| byte == 0u8);
-            // Found a block of all zeroes, and told to omit those from the snapshot.
-            if sparse {
-                if let Some(ref progress_bar) = *context.progress_bar {
-                    progress_bar.inc(1);
-                }
-                return Ok(());
+        let mode = context.zero_blocks;
+        let in_hole = context
+            .data_map
+            .as_ref()
+            .is_some_and(|m| m.range_is_hole(offset, count as u64));
+        let check_zero = match mode {
+            ZeroBlocks::Include => false,
+            ZeroBlocks::Omit => true,
+            ZeroBlocks::OmitHoles => in_hole,
+        };
+        let all_zero = check_zero && block.iter().all(|&byte| byte == 0u8);
+        if in_hole
+            && check_zero
+            && !all_zero
+            && !context
+                .hole_mismatch_warned
+                .swap(true, AtomicOrdering::Relaxed)
+        {
+            warn!(
+                "Filesystem reported a hole at offset {offset} in '{}' that contains data; \
+                 uploading it anyway",
+                path.display()
+            );
+        }
+        if omit_block(mode, in_hole, all_zero) {
+            if let Some(ref progress_bar) = *context.progress_bar {
+                progress_bar.inc(1);
             }
+            return Ok(());
         }
 
         // Blocks must be padded to the expected block size.
@@ -597,6 +702,8 @@ struct BlockContext {
     progress_bar: Arc<Option<ProgressBar>>,
     ebs_client: EbsClient,
     zero_blocks: ZeroBlocks,
+    data_map: Option<Arc<DataMap>>,
+    hole_mismatch_warned: Arc<AtomicBool>,
 }
 
 /// Potential errors while reading a local file and uploading a snapshot.
@@ -705,6 +812,15 @@ mod error {
         ))]
         OmitWithParentSnapshot,
 
+        #[snafu(display("Failed to build hole map for '{}': {}", path.display(), source))]
+        BuildDataMap {
+            path: PathBuf,
+            source: std::io::Error,
+        },
+
+        #[snafu(display("Hole map task failed: {}", source))]
+        HoleMapTask { source: tokio::task::JoinError },
+
         #[snafu(display("Worker count must be greater than zero"))]
         InvalidWorkerCount,
 
@@ -785,10 +901,47 @@ mod test {
         assert!(validate_zero_blocks(ZeroBlocks::Include, false).is_ok());
         assert!(validate_zero_blocks(ZeroBlocks::Include, true).is_ok());
         assert!(validate_zero_blocks(ZeroBlocks::Omit, false).is_ok());
-        assert!(matches!(
-            validate_zero_blocks(ZeroBlocks::Omit, true),
-            Err(Error(error::Error::OmitWithParentSnapshot))
-        ));
+        assert!(validate_zero_blocks(ZeroBlocks::OmitHoles, false).is_ok());
+        for mode in [ZeroBlocks::Omit, ZeroBlocks::OmitHoles] {
+            assert!(matches!(
+                validate_zero_blocks(mode, true),
+                Err(Error(error::Error::OmitWithParentSnapshot))
+            ));
+        }
+    }
+
+    #[test]
+    fn omit_block_truth_table() {
+        use ZeroBlocks::*;
+        // (mode, in_hole, all_zero, expected)
+        let cases = [
+            (Include, false, false, false),
+            (Include, false, true, false),
+            (Include, true, false, false),
+            (Include, true, true, false),
+            (Omit, false, false, false),
+            (Omit, false, true, true),
+            (Omit, true, false, false),
+            (Omit, true, true, true),
+            (OmitHoles, false, false, false),
+            (OmitHoles, false, true, false),
+            (OmitHoles, true, false, false),
+            (OmitHoles, true, true, true),
+        ];
+        for (mode, in_hole, all_zero, want) in cases {
+            assert_eq!(
+                omit_block(mode, in_hole, all_zero),
+                want,
+                "{mode:?} in_hole={in_hole} all_zero={all_zero}"
+            );
+        }
+        // `Omit` ignores hole information entirely.
+        for all_zero in [false, true] {
+            assert_eq!(
+                omit_block(Omit, false, all_zero),
+                omit_block(Omit, true, all_zero)
+            );
+        }
     }
 
     #[test]

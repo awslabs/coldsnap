@@ -130,9 +130,8 @@ async fn run() -> Result<()> {
             );
 
             let progress_bar = build_progress_bar(upload_args.no_progress, "Uploading");
-            let zero_blocks = upload_args
-                .omit_zero_blocks
-                .then_some(UploadZeroBlocks::Omit);
+            let zero_blocks =
+                resolve_zero_blocks(upload_args.omit_zero_blocks, upload_args.detect_holes)?;
 
             debug!("Uploading {}", upload_args.file.display());
             let snapshot_id = uploader
@@ -381,9 +380,36 @@ fn tag_from_str(input: &str) -> std::result::Result<Tag, String> {
     Ok(Tag::builder().key(key).value(val).build())
 }
 
+/// Map the mutually exclusive zero-block CLI switches to an upload mode.
+fn resolve_zero_blocks(omit: bool, detect_holes: bool) -> Result<Option<UploadZeroBlocks>> {
+    match (omit, detect_holes) {
+        (true, true) => error::ConflictingZeroBlockModesSnafu.fail(),
+        (true, false) => Ok(Some(UploadZeroBlocks::Omit)),
+        (false, true) => Ok(Some(UploadZeroBlocks::OmitHoles)),
+        (false, false) => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn resolve_zero_blocks_modes() {
+        assert_eq!(resolve_zero_blocks(false, false).unwrap(), None);
+        assert_eq!(
+            resolve_zero_blocks(true, false).unwrap(),
+            Some(UploadZeroBlocks::Omit)
+        );
+        assert_eq!(
+            resolve_zero_blocks(false, true).unwrap(),
+            Some(UploadZeroBlocks::OmitHoles)
+        );
+        assert!(matches!(
+            resolve_zero_blocks(true, true),
+            Err(error::Error::ConflictingZeroBlockModes)
+        ));
+    }
 
     #[test]
     fn valid_tag_inputs() {
@@ -437,7 +463,7 @@ struct UploadArgs {
     kms_key_id: Option<String>,
 
     #[argh(option)]
-    /// ID of an existing snapshot to record as the parent for EBS snapshot lineage; cannot be combined with --kms-key-id or --omit-zero-blocks
+    /// ID of an existing snapshot to record as the parent for EBS snapshot lineage; cannot be combined with --kms-key-id, --omit-zero-blocks or --detect-holes
     parent_snapshot_id: Option<String>,
 
     #[argh(switch)]
@@ -451,6 +477,10 @@ struct UploadArgs {
     #[argh(switch)]
     /// omit blocks of all zeros when uploading; omitted blocks read back as non-zero data on encrypted volumes created from the snapshot
     omit_zero_blocks: bool,
+
+    #[argh(switch)]
+    /// omit only filesystem holes (FIEMAP, else SEEK_HOLE); written zero blocks are uploaded. Requires the image's original sparseness; mutually exclusive with --omit-zero-blocks and --parent-snapshot-id
+    detect_holes: bool,
 
     #[argh(option)]
     /// number of concurrent upload workers (default: 64)
@@ -532,5 +562,8 @@ mod error {
 
         #[snafu(display("--parent-snapshot-id and --kms-key-id cannot be used together (EBS StartSnapshot rejects Encrypted + ParentSnapshotId)"))]
         ParentAndKms,
+
+        #[snafu(display("--omit-zero-blocks and --detect-holes cannot be used together"))]
+        ConflictingZeroBlockModes,
     }
 }
