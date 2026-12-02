@@ -55,7 +55,9 @@ $ coldsnap upload snap-1234 --tag "Key=MyKeyName,Value=MyKeyValue" --tag "Key=My
 ```
 
 If you want to omit blocks of all zeroes when uploading a snapshot, add `--omit-zero-blocks`.
-This was the historical behavior, but is usually incompatible with encrypted EBS snapshots.
+This was the historical behavior, but it is incompatible with encryption.
+On any encrypted volume created from the snapshot, omitted blocks read back as unpredictable non-zero data, not zeroes.
+That applies to snapshots encrypted at upload (with `--kms-key-id` or EBS encryption by default), and also to unencrypted snapshots or AMIs that are later copied or launched with encryption.
 Applications that write zeroes to blocks will expect to read zeroes back, and for that to work, the blocks must be present in the snapshot.
 If unsure, avoid using this option.
 It cannot be combined with `--parent-snapshot-id`: blocks that are not uploaded to an incremental snapshot keep the parent snapshot's data instead of reading back as zeroes.

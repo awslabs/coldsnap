@@ -7,7 +7,7 @@ Upload Amazon EBS snapshots.
 
 use crate::block_device::get_block_device_size;
 use aws_sdk_ebs::primitives::ByteStream;
-use aws_sdk_ebs::types::{ChecksumAggregationMethod, ChecksumAlgorithm, Tag};
+use aws_sdk_ebs::types::{ChecksumAggregationMethod, ChecksumAlgorithm, SseType, Tag};
 use aws_sdk_ebs::Client as EbsClient;
 use base64::engine::general_purpose::STANDARD as base64_engine;
 use base64::Engine as _;
@@ -97,8 +97,11 @@ pub enum ZeroBlocks {
     /// Include blocks of all zeroes in the snapshot.
     Include,
     /// Omit blocks of all zeroes from the snapshot.
-    /// This is incompatible with encrypted snapshots if the application expects to read zeroes
-    /// from those blocks. It cannot be combined with a parent snapshot, since omitted blocks
+    /// On any encrypted volume created from the snapshot, omitted blocks read back as
+    /// unpredictable non-zero data, not zeroes. That includes snapshots encrypted at upload
+    /// (explicit KMS key or EBS encryption by default) and unencrypted snapshots, or AMIs, that
+    /// are later copied or launched with encryption. Only use this if nothing reads those blocks
+    /// before writing them. It cannot be combined with a parent snapshot, since omitted blocks
     /// would keep the parent's data instead of reading back as zeroes.
     Omit,
 }
@@ -210,7 +213,7 @@ impl SnapshotUploader {
 
         // Start the snapshot, which gives us the ID and block size we need.
         debug!("Uploading {volume_size}G to snapshot...");
-        let (snapshot_id, block_size) = self
+        let (snapshot_id, block_size, encrypted) = self
             .start_snapshot(
                 volume_size,
                 description,
@@ -219,6 +222,12 @@ impl SnapshotUploader {
                 parent_snapshot_id,
             )
             .await?;
+        if encrypted && matches!(zero_blocks, ZeroBlocks::Omit) {
+            warn!(
+                "Snapshot {snapshot_id} is encrypted: omitted zero blocks will read back as \
+                 non-zero data, not zeroes, on volumes created from it"
+            );
+        }
         let file_blocks = (file_size + i64::from(block_size - 1)) / i64::from(block_size);
         let file_blocks =
             i32::try_from(file_blocks).with_context(|_| error::ConvertNumberSnafu {
@@ -392,7 +401,8 @@ impl SnapshotUploader {
         Ok(file_len)
     }
 
-    /// Start a new snapshot and return the ID and block size for subsequent puts.
+    /// Start a new snapshot and return the ID and block size for subsequent puts, and whether
+    /// EBS encrypted the snapshot (explicitly, by default, or through an encrypted parent).
     async fn start_snapshot(
         &self,
         volume_size: i64,
@@ -400,7 +410,7 @@ impl SnapshotUploader {
         tags: Option<Vec<Tag>>,
         kms_key_id: Option<String>,
         parent_snapshot_id: Option<String>,
-    ) -> Result<(String, i32)> {
+    ) -> Result<(String, i32, bool)> {
         let mut request = self.ebs_clients[0]
             .start_snapshot()
             .volume_size(volume_size)
@@ -422,6 +432,11 @@ impl SnapshotUploader {
 
         let start_response = request.send().await.context(error::StartSnapshotSnafu)?;
 
+        let encrypted = start_response.kms_key_arn().is_some()
+            || matches!(
+                start_response.sse_type(),
+                Some(SseType::SseEbs | SseType::SseKms)
+            );
         let snapshot_id = start_response
             .snapshot_id
             .context(error::FindSnapshotIdSnafu)?;
@@ -429,7 +444,7 @@ impl SnapshotUploader {
             .block_size
             .context(error::FindSnapshotBlockSizeSnafu)?;
 
-        Ok((snapshot_id, block_size))
+        Ok((snapshot_id, block_size, encrypted))
     }
 
     /// Complete a snapshot.

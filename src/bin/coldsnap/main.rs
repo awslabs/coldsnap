@@ -449,7 +449,7 @@ struct UploadArgs {
     wait: bool,
 
     #[argh(switch)]
-    /// omit blocks of all zeros when uploading
+    /// omit blocks of all zeros when uploading; omitted blocks read back as non-zero data on encrypted volumes created from the snapshot
     omit_zero_blocks: bool,
 
     #[argh(option)]

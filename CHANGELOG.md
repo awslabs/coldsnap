@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Warn when `ZeroBlocks::Omit` is used for a snapshot that EBS encrypts, and document that omitted blocks read back as non-zero data on any encrypted volume created from the snapshot, including encrypted launches of unencrypted snapshots
+
 ### Fixed
 - Reject `--omit-zero-blocks` / `ZeroBlocks::Omit` combined with `--parent-snapshot-id`; omitted blocks kept the parent snapshot's data instead of reading back as zeroes
 
