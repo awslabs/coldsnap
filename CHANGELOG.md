@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Add `--detect-holes` flag and `ZeroBlocks::OmitHoles` to omit only filesystem holes found with `FIEMAP` (falling back to `SEEK_DATA`/`SEEK_HOLE`), uploading explicitly written, zero-range and preallocated zero blocks; like `Omit`, it warns when EBS encrypts the snapshot
+
+### Changed
+- `ZeroBlocks` is now `#[non_exhaustive]` (breaking for exhaustive matches)
+- Warn when `ZeroBlocks::Omit` is used for a snapshot that EBS encrypts, and document that omitted blocks read back as non-zero data on any encrypted volume created from the snapshot, including encrypted launches of unencrypted snapshots
+
+### Fixed
+- Reject `--omit-zero-blocks` / `ZeroBlocks::Omit` combined with `--parent-snapshot-id`; omitted blocks kept the parent snapshot's data instead of reading back as zeroes
+
 ## [0.12.0] - 2026-08-18
 
 ### Added
