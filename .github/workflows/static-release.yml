@@ -1,0 +1,95 @@
+name: Static binaries
+# Runs the project's checks (rust.yml), then builds coldsnap as a fully static
+# musl executable for amd64 and arm64 on native runners and checks it runs
+# without a musl loader. On a v* tag it publishes both binaries with SHA256SUMS
+# and build provenance to the GitHub release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  checks:
+    uses: ./.github/workflows/rust.yml
+    permissions:
+      contents: read
+
+  build:
+    needs: checks
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build static binary
+        env:
+          TARGET: ${{ matrix.target }}
+          # rust:1.100.1-alpine3.24, a multi-arch index; the runner pulls its own architecture.
+          IMAGE: rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
+        run: |
+          # Alpine's Rust links musl dynamically by default. An explicit --target keeps
+          # +crt-static off the host build, where proc-macros must stay dynamic.
+          docker run --rm -v "$PWD:/src" -w /src -e TARGET \
+            -e "CARGO_TARGET_$(echo "$TARGET" | tr a-z- A-Z_)_RUSTFLAGS=-C target-feature=+crt-static" \
+            "$IMAGE" sh -c 'apk add -q musl-dev && cargo build --release --locked --target "$TARGET"'
+      - name: Check it is static and runs on glibc
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          bin="target/$TARGET/release/coldsnap"
+          file "$bin"
+          # amd64 links as static-pie, arm64 as plain static; both need no loader.
+          file "$bin" | grep -qE "statically linked|static-pie linked"
+          "$bin" --help > /dev/null
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          mkdir dist
+          cp "$bin" "dist/coldsnap-$version-linux-$ARCH"
+          (cd dist && sha256sum coldsnap-*)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coldsnap-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: coldsnap-*
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum coldsnap-* | tee SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/coldsnap-*
+      - name: Publish to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 ||
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TAG" --notes "Static musl builds of coldsnap $TAG."
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*
