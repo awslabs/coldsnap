@@ -1,8 +1,9 @@
-name: Static binaries
+name: Static binaries and image
 # Runs the project's checks (rust.yml), then builds coldsnap as a fully static
 # musl executable for amd64 and arm64 on native runners and checks it runs
 # without a musl loader. On a v* tag it publishes both binaries with SHA256SUMS
-# and build provenance to the GitHub release.
+# and build provenance to the GitHub release, and a multi-arch image holding
+# the same binaries to ghcr.io, with its own provenance.
 on:
   push:
     tags: ["v*"]
@@ -93,3 +94,51 @@ jobs:
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 ||
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TAG" --notes "Static musl builds of coldsnap $TAG."
           gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*
+
+  image:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/coldsnap
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The image is built from the binaries the build job produced, not a second compile.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: coldsnap-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: dist
+          file: .github/docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.ref_name }}
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - name: Check the pushed image
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          docker buildx imagetools inspect "$IMAGE@$DIGEST"
+          # The runner is amd64; this proves the image runs with no shell or libc.
+          docker run --rm "$IMAGE@$DIGEST" --help > /dev/null
