@@ -2,6 +2,8 @@ name: Rust
 permissions:
   contents: read
 on:
+  # lets the static release workflow run these checks before it builds
+  workflow_call:
   # triggers when a PR is posted
   pull_request:
     branches: [develop]
