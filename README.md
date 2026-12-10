@@ -55,12 +55,28 @@ $ coldsnap upload snap-1234 --tag "Key=MyKeyName,Value=MyKeyValue" --tag "Key=My
 ```
 
 If you want to omit blocks of all zeroes when uploading a snapshot, add `--omit-zero-blocks`.
-This was the historical behavior, but is usually incompatible with encrypted EBS snapshots.
+This was the historical behavior, but it is incompatible with encryption.
+On any encrypted volume created from the snapshot, omitted blocks read back as unpredictable non-zero data, not zeroes.
+That applies to snapshots encrypted at upload (with `--kms-key-id` or EBS encryption by default), and also to unencrypted snapshots or AMIs that are later copied or launched with encryption.
 Applications that write zeroes to blocks will expect to read zeroes back, and for that to work, the blocks must be present in the snapshot.
 If unsure, avoid using this option.
+It cannot be combined with `--parent-snapshot-id`: blocks that are not uploaded to an incremental snapshot keep the parent snapshot's data instead of reading back as zeroes.
 
 ```
 $ coldsnap upload disk.img --omit-zero-blocks
+```
+
+If you want to omit only blocks that were never written, add `--detect-holes` instead.
+coldsnap omits a block only if it lies entirely in a filesystem hole and reads back as zeroes.
+On Linux it finds holes with `FIEMAP`, so blocks explicitly written with zeroes, including regions zeroed with `fallocate --zero-range` or preallocated with `fallocate`, are uploaded; regions removed with `fallocate --punch-hole` are holes.
+If the filesystem does not support `FIEMAP` (for example ZFS or tmpfs), coldsnap falls back to `SEEK_DATA`/`SEEK_HOLE`, which may report zero-range and preallocated regions as holes, and filesystems that store zero blocks as holes (such as ZFS with compression) report written zeroes as holes too.
+Omitted blocks still read back as non-zero data on encrypted volumes, so this is only safe for encrypted use if nothing reads never-written regions of the image before writing them, which is typically true for filesystem free space.
+This only helps if the file still has the sparseness it had when the image was created: decompressing it (for example with `lz4 -d`) or copying it with `cp --sparse=always` turns written zeroes into holes, and those blocks would then be omitted.
+If the filesystem does not support hole detection, or the source is a block device, every block is uploaded.
+`--detect-holes` cannot be combined with `--omit-zero-blocks` or `--parent-snapshot-id`.
+
+```
+$ coldsnap upload disk.img --detect-holes
 ```
 
 If you want to encrypt with a specific KMS key when uploading a snapshot, add `--kms-key-id` and the desired ARN.
